@@ -96,7 +96,13 @@ jobs:
           set -euo pipefail
           mkdir -p repo-out
           shopt -s nullglob
-          pkgfiles=("$PKG"/*.pkg.tar.zst)
+          pkgfiles=()
+          for f in "$PKG"/*.pkg.tar.zst; do
+            case "$f" in
+              *-debug-*.pkg.tar.zst|*.src.pkg.tar.zst) continue ;;
+            esac
+            pkgfiles+=("$f")
+          done
           [ "${#pkgfiles[@]}" -eq 1 ] || { echo "::error::expected exactly one built package, found ${#pkgfiles[@]}"; exit 1; }
           cp "${pkgfiles[0]}" repo-out/
           # First run: the release has no database yet, ignore failures.

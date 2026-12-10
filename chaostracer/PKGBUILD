@@ -30,7 +30,7 @@ makedepends=(
   'cargo'
   'pkgconf'
 )
-options=(!lto)
+options=(!debug !lto)
 
 source=("$url/archive/refs/tags/v$_tagver.tar.gz")
 sha256sums=('SKIP')
