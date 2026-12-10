@@ -109,7 +109,7 @@ jobs:
           gh release download repo --pattern 'axioncs.db.tar.zst' --dir repo-out || true
           gh release download repo --pattern 'axioncs.files.tar.zst' --dir repo-out || true
           cd repo-out
-          repo-add --files axioncs.db.tar.zst ./*.pkg.tar.zst
+          repo-add axioncs.db.tar.zst ./*.pkg.tar.zst
           # Release assets cannot be symlinks; ship real copies as .db/.files.
           cp --remove-destination axioncs.db.tar.zst axioncs.db
           cp --remove-destination axioncs.files.tar.zst axioncs.files
