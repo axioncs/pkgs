@@ -1,0 +1,169 @@
+# Maintainer: axioncs <https://github.com/axioncs>
+
+pkgname=ember
+pkgver=0.0.0
+pkgrel=1
+pkgdesc="Steam library tooling for Linux"
+arch=('x86_64')
+url="https://github.com/axioncs/ember"
+license=('AGPL-3.0-only')
+
+# pkgver may not contain '-', so CI writes beta tags with '_' (0.9.0_beta.13);
+# the tag version keeps the hyphen.
+_tagver=${pkgver//_/-}
+
+depends=(
+  'curl'      # core dlopens libcurl.so.4
+  'dbus'      # core dlopens libdbus-1.so.3 for logging
+  'lua'       # CLI interpreter (5.4)
+  'openssl'   # core dlopens libcrypto.so.3
+  'procps-ng' # pgrep, used by the CLI/installed units
+  'unzip'     # manifest import in the core and CLI
+  'zlib'      # core dlopens libz.so.1
+)
+optdepends=(
+  'rclone: ember cloud sync'
+  'steam: launch Steam with ember via steam-ember'
+)
+makedepends=(
+  'bash'
+  'curl'
+  'git'
+  'openssl'
+  'pkgconf'
+  'zlib'
+)
+
+source=("$url/archive/refs/tags/v$_tagver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$_tagver"
+  # Upstream release staging: clones ember-core at the same tag, builds
+  # ember-core.so + ember-library-inject.so, compiles ember-cdpd and
+  # stages the CLI, JS assets and tools into dist/.
+  EMBER_CORE_REF="v$_tagver" sh scripts/build-release.sh "v$_tagver"
+}
+
+package() {
+  cd "$pkgname-$_tagver"
+
+  local stage="$srcdir/ember-stage"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  tar -xzf "dist/ember-v$_tagver-x86_64-linux.tar.gz" -C "$stage"
+
+  # Core libraries and the helpers the core resolves beside itself.
+  install -Dm755 "$stage/ember-core.so" "$pkgdir/usr/lib/ember/ember-core.so"
+  install -Dm755 "$stage/ember-library-inject.so" \
+    "$pkgdir/usr/lib/ember/ember-library-inject.so"
+  install -Dm755 "$stage/tools/ember-autoupdate.sh" \
+    "$pkgdir/usr/lib/ember/ember-autoupdate.sh"
+  cp -a "$stage/tools" "$pkgdir/usr/lib/ember/"
+
+  # CLI, DevTools helper and UI assets (scriptDir()-relative lookups).
+  install -Dm644 "$stage/ember.lua" "$pkgdir/usr/share/ember/ember.lua"
+  install -Dm755 "$stage/ember-cdpd" "$pkgdir/usr/share/ember/ember-cdpd"
+  install -Dm644 "$stage/badge.js" "$pkgdir/usr/share/ember/badge.js"
+  install -Dm644 "$stage/panel.js" "$pkgdir/usr/share/ember/panel.js"
+  install -Dm644 "$stage/themes/example.css" \
+    "$pkgdir/usr/share/ember/themes/example.css"
+  install -Dm644 "$stage/VERSION" "$pkgdir/usr/share/ember/VERSION"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  cat > "$pkgdir/usr/bin/ember" <<'EOF'
+#!/bin/sh
+exec lua /usr/share/ember/ember.lua "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/ember"
+
+  # steam-ember: resolve the real steam on PATH (never this launcher),
+  # then load the libcurl redirector ahead of the audit library.
+  cat > "$pkgdir/usr/bin/steam-ember" <<'EOF'
+#!/bin/sh
+self="$(readlink -f "$0")"
+real=""
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+  [ -x "$dir/steam" ] || continue
+  resolved="$(readlink -f "$dir/steam" 2>/dev/null || true)"
+  [ -n "$resolved" ] || continue
+  [ "$resolved" = "$self" ] && continue
+  real="$dir/steam"
+  break
+done
+IFS=$old_ifs
+[ -n "$real" ] || { printf 'steam-ember: no steam binary on PATH\n' >&2; exit 127; }
+
+AUDIT="/usr/lib/ember/ember-library-inject.so:/usr/lib/ember/ember-core.so"
+if [ "${EMBER_CEF:-1}" != 0 ]; then
+  exec env LD_AUDIT="$AUDIT" "$real" "$@"
+fi
+exec env -u LD_AUDIT "$real" "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/steam-ember"
+
+  cat > "$pkgdir/usr/share/applications/wired-steam.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Wired Steam
+GenericName=Game Store
+Comment=Steam with ember loaded, for games ember added
+Exec=steam-ember %U
+Icon=steam
+Terminal=false
+Categories=Game;
+StartupWMClass=Steam
+MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;
+EOF
+  chmod 644 "$pkgdir/usr/share/applications/wired-steam.desktop"
+
+  cat > "$pkgdir/usr/lib/systemd/user/ember-ui-watch.service" <<'EOF'
+[Unit]
+Description=ember store-page badge watcher
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ember ui watch --quiet
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
+EOF
+  chmod 644 "$pkgdir/usr/lib/systemd/user/ember-ui-watch.service"
+
+  cat > "$pkgdir/usr/lib/systemd/user/ember-cloud-push.service" <<'EOF'
+[Unit]
+Description=Push ember cloud saves to the configured rclone remote
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ember cloud push
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=idle
+EOF
+  chmod 644 "$pkgdir/usr/lib/systemd/user/ember-cloud-push.service"
+
+  cat > "$pkgdir/usr/lib/systemd/user/ember-cloud-push.timer" <<'EOF'
+[Unit]
+Description=Periodic ember cloud save push
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+Unit=ember-cloud-push.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "$pkgdir/usr/lib/systemd/user/ember-cloud-push.timer"
+}

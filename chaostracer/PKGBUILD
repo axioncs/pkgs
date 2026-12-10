@@ -1,0 +1,59 @@
+# Maintainer: axioncs <https://github.com/axioncs>
+
+pkgname=chaostracer
+pkgver=0.0.0
+pkgrel=1
+pkgdesc="Native desktop productivity meter"
+arch=('x86_64')
+url="https://github.com/axioncs/chaostracer"
+license=('MIT')
+
+# pkgver may not contain '-', so CI writes beta tags with '_' (0.1.0_beta.1);
+# the tag version keeps the hyphen.
+_tagver=${pkgver//_/-}
+
+depends=(
+  'gcc-libs'
+  'libglvnd'          # libGL.so.1, loaded by eframe/glow
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxinerama'
+  'libxkbcommon'
+  'libxrandr'
+  'sqlite'
+  'vulkan-icd-loader' # libvulkan.so.1, loaded by wgpu
+  'wayland'
+  'zlib'
+)
+makedepends=(
+  'cargo'
+  'pkgconf'
+)
+options=(!lto)
+
+source=("$url/archive/refs/tags/v$_tagver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$_tagver"
+  # Compile-time asset root, same mechanism as the Nix package: the
+  # binary falls back to this path when ./assets is not in the cwd.
+  export CHAOS_NIX_ASSETS="/usr/share/$pkgname/assets"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$pkgname-$_tagver"
+
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 "$pkgname.desktop" \
+    "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 assets/chaostracer.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+
+  install -dm755 "$pkgdir/usr/share/$pkgname/assets"
+  cp -a assets/mascot assets/fonts "$pkgdir/usr/share/$pkgname/assets/"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
