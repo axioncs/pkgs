@@ -21,8 +21,7 @@ depends=(
   'libxinerama'
   'libxkbcommon'
   'libxrandr'
-  'sqlite'
-  'vulkan-icd-loader' # libvulkan.so.1, loaded by wgpu
+  'vulkan-icd-loader' # libvulkan.so.1, loaded by wgpu via dlopen
   'wayland'
   'zlib'
 )
