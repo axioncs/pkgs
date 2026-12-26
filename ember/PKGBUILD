@@ -35,7 +35,7 @@ makedepends=(
 )
 options=(!debug)
 
-source=("$url/archive/refs/tags/v$_tagver.tar.gz")
+source=("$pkgname-$_tagver.tar.gz::$url/archive/refs/tags/v$_tagver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
@@ -139,7 +139,7 @@ Nice=10
 IOSchedulingClass=idle
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
   chmod 644 "$pkgdir/usr/lib/systemd/user/ember-ui-watch.service"
 
@@ -163,7 +163,6 @@ Description=Periodic ember cloud save push
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=15min
-Persistent=true
 Unit=ember-cloud-push.service
 
 [Install]

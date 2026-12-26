@@ -15,29 +15,43 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
-# Serializes repo database updates so concurrent releases cannot race
-# the download -> repo-add -> upload cycle.
+# One run at a time, so database updates cannot race. queue: max keeps
+# every waiting run instead of only the newest one.
 concurrency:
   group: repo-db
   cancel-in-progress: false
+  queue: max
+
+# Container jobs default to sh.
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  # Runs upstream code, so it gets no write token and no signing key.
   build:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
+    outputs:
+      package: ${{ steps.resolve.outputs.package }}
+      pkgver: ${{ steps.resolve.outputs.pkgver }}
+      pkgrel: ${{ steps.resolve.outputs.pkgrel }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
     steps:
       - name: Install CI dependencies
-        run: |
-          pacman -Syu --noconfirm --needed git sudo github-cli
+        run: pacman -Syu --noconfirm --needed git github-cli
 
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Resolve package and version
+      - name: Resolve package, version and release number
         id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_PACKAGE: ${{ inputs.package || github.event.client_payload.package }}
           INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version }}
         run: |
@@ -45,106 +59,179 @@ jobs:
           pkg="${INPUT_PACKAGE:?missing package}"
           ver="${INPUT_VERSION:?missing version}"
           ver="${ver#v}"
-          # pkgver cannot contain '-'; PKGBUILDs derive the tag version back.
-          pkgver="${ver//-/_}"
           case "$pkg" in
-            *[!a-z0-9._-]*|'') echo "::error::invalid package name: $pkg"; exit 1 ;;
+            *[!a-z0-9._-]*|'') echo "::error::invalid package name"; exit 1 ;;
           esac
           case "$ver" in
-            *[!0-9A-Za-z._-]*|'') echo "::error::invalid version: $ver"; exit 1 ;;
+            *[!0-9A-Za-z._-]*|'') echo "::error::invalid version"; exit 1 ;;
           esac
           test -f "$pkg/PKGBUILD" || { echo "::error::no PKGBUILD for package: $pkg"; exit 1; }
+          # pkgver cannot contain '-'; PKGBUILDs derive the tag version back.
+          pkgver="${ver//-/_}"
+
+          # One higher than any published build of this version, else 1.
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.tag_name == "repo") | .assets[].name')
+          pkgrel=1
+          prefix="$pkg-$pkgver-"
+          suffix="-x86_64.pkg.tar.zst"
+          while IFS= read -r name; do
+            [[ "$name" == "$prefix"*"$suffix" ]] || continue
+            rel="${name#"$prefix"}"
+            rel="${rel%"$suffix"}"
+            [[ "$rel" =~ ^[0-9]+$ ]] || continue
+            if (( rel >= pkgrel )); then pkgrel=$((rel + 1)); fi
+          done <<< "$assets"
+
           {
             echo "package=$pkg"
-            echo "version=$ver"
             echo "pkgver=$pkgver"
+            echo "pkgrel=$pkgrel"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Ensure repo release exists
+      # Outputs are recorded before any upstream code runs.
+      - name: Fetch source, pin checksum and install dependencies
+        id: prepare
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          PKG: ${{ steps.resolve.outputs.package }}
+          PKGVER: ${{ steps.resolve.outputs.pkgver }}
+          PKGREL: ${{ steps.resolve.outputs.pkgrel }}
         run: |
           set -euo pipefail
-          if ! gh release view repo >/dev/null 2>&1; then
-            gh release create repo \
-              --title "Arch repository" \
-              --notes "Pacman repository assets for the axioncs repo."
-          fi
+          cd "$PKG"
+          sed -i "s/^pkgver=.*/pkgver=$PKGVER/; s/^pkgrel=.*/pkgrel=$PKGREL/" PKGBUILD
+          tagver="${PKGVER//_/-}"
+          url=$(bash -c 'source ./PKGBUILD; printf %s "$url"')
+          curl -fsSL --retry 3 -o "$PKG-$tagver.tar.gz" "$url/archive/refs/tags/v$tagver.tar.gz"
+          sha=$(sha256sum "$PKG-$tagver.tar.gz" | cut -d' ' -f1)
+          sed -i "s/^sha256sums=.*/sha256sums=('$sha')/" PKGBUILD
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          # Install as root here, so the build user needs no sudo.
+          mapfile -t deps < <(bash -c 'source ./PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"')
+          pacman -S --noconfirm --needed --asdeps "${deps[@]}"
 
       - name: Build package
         env:
           PKG: ${{ steps.resolve.outputs.package }}
-          PKVER: ${{ steps.resolve.outputs.pkgver }}
         run: |
           set -euo pipefail
-          id builder >/dev/null 2>&1 || useradd -m builder
-          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
-          chmod 0440 /etc/sudoers.d/builder
-          sed -i "s/^pkgver=.*/pkgver=$PKVER/" "$PKG/PKGBUILD"
-          sed -i "s/^pkgrel=.*/pkgrel=1/" "$PKG/PKGBUILD"
-          rm -f "$PKG"/*.pkg.tar.zst
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          sudo -u builder bash -lc "cd \"$GITHUB_WORKSPACE/$PKG\" && makepkg -sf --noconfirm"
+          useradd -m builder
+          chown -R builder:builder "$PKG"
+          runuser -l builder -c "cd '$GITHUB_WORKSPACE/$PKG' && makepkg -f --noconfirm"
 
-      - name: Update repository database
+      - name: Hand package to the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ steps.resolve.outputs.package }}/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    env:
+      PKG: ${{ needs.build.outputs.package }}
+      PKGVER: ${{ needs.build.outputs.pkgver }}
+      PKGREL: ${{ needs.build.outputs.pkgrel }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Install CI dependencies
+        run: pacman -Syu --noconfirm --needed git github-cli
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download built package
+        uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/built
+
+      - name: Import signing key
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PKG: ${{ steps.resolve.outputs.package }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p repo-out
-          shopt -s nullglob
-          pkgfiles=()
-          for f in "$PKG"/*.pkg.tar.zst; do
-            case "$f" in
-              *-debug-*.pkg.tar.zst|*.src.pkg.tar.zst) continue ;;
-            esac
-            pkgfiles+=("$f")
-          done
-          [ "${#pkgfiles[@]}" -eq 1 ] || { echo "::error::expected exactly one built package, found ${#pkgfiles[@]}"; exit 1; }
-          cp "${pkgfiles[0]}" repo-out/
-          # First run: the release has no database yet, ignore failures.
-          gh release download repo --pattern 'axioncs.db.tar.zst' --dir repo-out || true
-          gh release download repo --pattern 'axioncs.files.tar.zst' --dir repo-out || true
+          [ -n "$GPG_PRIVATE_KEY" ] || { echo "::error::GPG_PRIVATE_KEY secret is not set"; exit 1; }
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          fpr=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "KEYID=$fpr" >> "$GITHUB_ENV"
+
+      - name: Update and sign the repository database
+        run: |
+          set -euo pipefail
+          # The artifact comes from the untrusted job: accept only this name.
+          file="$PKG-$PKGVER-$PKGREL-x86_64.pkg.tar.zst"
+          built=$(find "$RUNNER_TEMP/built" -name "$file" -type f)
+          [ -n "$built" ] || { echo "::error::expected $file"; exit 1; }
+          mkdir repo-out
+          cp "$built" "repo-out/$file"
+
+          assets=$(gh api "repos/$GH_REPO/releases" --paginate \
+            --jq '.[] | select(.tag_name == "repo") | .assets[].name')
+          if grep -qx 'axioncs.db.tar.zst' <<< "$assets"; then
+            # Any download failure stops the run.
+            gh release download repo --dir repo-out \
+              --pattern 'axioncs.db.tar.zst' --pattern 'axioncs.files.tar.zst'
+          elif grep -q '\.pkg\.tar\.zst$' <<< "$assets"; then
+            echo "::error::packages are published but the database is missing; restore it first"
+            exit 1
+          fi
+
           cd repo-out
-          repo-add axioncs.db.tar.zst ./*.pkg.tar.zst
-          # Release assets cannot be symlinks; ship real copies as .db/.files.
-          cp --remove-destination axioncs.db.tar.zst axioncs.db
-          cp --remove-destination axioncs.files.tar.zst axioncs.files
-          ls -la
+          gpg --batch --local-user "$KEYID" --detach-sign "$file"
+          repo-add --sign --key "$KEYID" axioncs.db.tar.zst "$file"
+          # Release assets cannot be symlinks; ship real copies.
+          for name in db files; do
+            cp --remove-destination "axioncs.$name.tar.zst" "axioncs.$name"
+            cp --remove-destination "axioncs.$name.tar.zst.sig" "axioncs.$name.sig"
+          done
 
       - name: Upload repository assets
-        id: upload
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          gh release view repo >/dev/null 2>&1 ||
+            gh release create repo --title "Arch repository" \
+              --notes "Pacman repository assets for the axioncs repo."
+          # Packages first, so the database never points at a missing file.
+          gh release upload repo repo-out/*.pkg.tar.zst repo-out/*.pkg.tar.zst.sig --clobber
           gh release upload repo \
-            repo-out/*.pkg.tar.zst \
-            repo-out/axioncs.db repo-out/axioncs.db.tar.zst \
-            repo-out/axioncs.files repo-out/axioncs.files.tar.zst \
+            repo-out/axioncs.{db,files}{,.sig} \
+            repo-out/axioncs.{db,files}.tar.zst{,.sig} \
             --clobber
-          echo "new_package=$(basename repo-out/*.pkg.tar.zst)" >> "$GITHUB_OUTPUT"
 
       - name: Prune older versions
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PKG: ${{ steps.resolve.outputs.package }}
-          NEW_PACKAGE: ${{ steps.upload.outputs.new_package }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/releases/tags/repo" \
-            --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
-            case "$name" in
-              "$PKG"-*.pkg.tar.zst)
-                if [ "$name" != "$NEW_PACKAGE" ]; then
-                  echo "deleting old asset $name (id $id)"
-                  gh api -X DELETE "repos/${GH_REPO}/releases/assets/$id"
-                fi
-                ;;
-            esac
-          done
+          keep="$PKG-$PKGVER-$PKGREL-x86_64.pkg.tar.zst"
+          pattern="^${PKG//./\\.}-[^-]+-[0-9]+-x86_64\.pkg\.tar\.zst(\.sig)?$"
+          assets=$(gh api "repos/$GH_REPO/releases" --paginate \
+            --jq '.[] | select(.tag_name == "repo") | .assets[] | "\(.id) \(.name)"')
+          while read -r id name; do
+            [[ "$name" =~ $pattern ]] || continue
+            [[ "$name" == "$keep" || "$name" == "$keep.sig" ]] && continue
+            echo "deleting old asset $name"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$id"
+          done <<< "$assets"
+
+      - name: Record version and checksum in the PKGBUILD
+        run: |
+          set -euo pipefail
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          sed -i "s/^pkgver=.*/pkgver=$PKGVER/; s/^pkgrel=.*/pkgrel=$PKGREL/; s/^sha256sums=.*/sha256sums=('$SHA256')/" "$PKG/PKGBUILD"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --quiet -- "$PKG/PKGBUILD" && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "$PKG: $PKGVER-$PKGREL" -- "$PKG/PKGBUILD"
+          git pull --rebase
+          git push

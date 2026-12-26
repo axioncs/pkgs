@@ -31,7 +31,7 @@ makedepends=(
 )
 options=(!debug !lto)
 
-source=("$url/archive/refs/tags/v$_tagver.tar.gz")
+source=("$pkgname-$_tagver.tar.gz::$url/archive/refs/tags/v$_tagver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
