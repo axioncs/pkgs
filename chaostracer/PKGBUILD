@@ -6,7 +6,7 @@ pkgrel=2
 pkgdesc="Native desktop productivity meter"
 arch=('x86_64')
 url="https://github.com/axioncs/chaostracer"
-license=('MIT')
+license=('MIT' 'LicenseRef-chaostracer-art')
 
 # pkgver may not contain '-', so CI writes beta tags with '_' (0.1.0_beta.1);
 # the tag version keeps the hyphen.
@@ -37,7 +37,7 @@ sha256sums=('8395efe11f1a8a4bfa7ee31f2490268fc0aaaea3acf2dc4dc3f47bbc90edefd6')
 build() {
   cd "$pkgname-$_tagver"
   # Compile-time asset root, same mechanism as the Nix package: the
-  # binary falls back to this path when ./assets is not in the cwd.
+  # binary prefers this path over ./assets in the working directory.
   export CHAOS_NIX_ASSETS="/usr/share/$pkgname/assets"
   cargo build --release --locked
 }
@@ -55,4 +55,8 @@ package() {
   cp -a assets/mascot assets/fonts "$pkgdir/usr/share/$pkgname/assets/"
 
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  if [[ -f assets/mascot/LICENSE ]]; then
+    install -Dm644 assets/mascot/LICENSE \
+      "$pkgdir/usr/share/licenses/$pkgname/LICENSE.mascot-art"
+  fi
 }
