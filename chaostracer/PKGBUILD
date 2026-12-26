@@ -1,8 +1,8 @@
 # Maintainer: axioncs <https://github.com/axioncs>
 
 pkgname=chaostracer
-pkgver=0.0.0
-pkgrel=1
+pkgver=0.2.1
+pkgrel=2
 pkgdesc="Native desktop productivity meter"
 arch=('x86_64')
 url="https://github.com/axioncs/chaostracer"
@@ -32,7 +32,7 @@ makedepends=(
 options=(!debug !lto)
 
 source=("$pkgname-$_tagver.tar.gz::$url/archive/refs/tags/v$_tagver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('8395efe11f1a8a4bfa7ee31f2490268fc0aaaea3acf2dc4dc3f47bbc90edefd6')
 
 build() {
   cd "$pkgname-$_tagver"
