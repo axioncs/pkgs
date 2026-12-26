@@ -1,7 +1,7 @@
 # Maintainer: axioncs <https://github.com/axioncs>
 
 pkgname=ember
-pkgver=0.0.0
+pkgver=0.10.1
 pkgrel=1
 pkgdesc="Steam library tooling for Linux"
 arch=('x86_64')
@@ -36,7 +36,7 @@ makedepends=(
 options=(!debug)
 
 source=("$pkgname-$_tagver.tar.gz::$url/archive/refs/tags/v$_tagver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('a08c879681cefe2145e08fadc5d4dcc1ce6c8ec8ada8595fc9d744c82771846d')
 
 build() {
   cd "$pkgname-$_tagver"
